@@ -30,9 +30,8 @@ from deepali.core.functional import grid_sample
 from deepali.losses.functional import bending_loss, dice_loss
 from scipy.ndimage import gaussian_filter
 
-from TPTBox.core.np_utils import distance_transform_edt_fast as distance_transform_edt
-
 from TPTBox import NII
+from TPTBox.core.np_utils import distance_transform_edt_fast as distance_transform_edt
 
 _EPS = 1e-6
 
@@ -262,6 +261,7 @@ def _run(p: _Params, opt, loss_fn, steps: int, patience: int, *, desc: str | Non
     if desc is not None:
         try:
             from tqdm import tqdm
+
             bar = tqdm(total=steps, desc=desc, leave=False, dynamic_ncols=True)
         except ImportError:
             bar = None
@@ -402,6 +402,7 @@ def refine_rigid(
                     tasks.append((c, sl, world[sl][None], fix_oh[:, c : c + 1][(slice(None), slice(None), *sl)], w_crop))
 
                 if tasks:
+
                     def loss_a():
                         R, t = p.Rt()
                         total = 0.0
@@ -413,8 +414,11 @@ def refine_rigid(
 
                     t_start = time.perf_counter()
                     first, best, done = _run(
-                        p, _adam(p, cfg, 1.0), loss_a,
-                        cfg.per_level(cfg.steps, lvl, 0), cfg.patience,
+                        p,
+                        _adam(p, cfg, 1.0),
+                        loss_a,
+                        cfg.per_level(cfg.steps, lvl, 0),
+                        cfg.patience,
                         desc=f"independent@{sp}mm" if verbose else None,
                     )
                     log.add(
@@ -473,8 +477,11 @@ def refine_rigid(
                     return loss
 
                 first, best, done = _run(
-                    p, _adam(p, cfg, cfg.joint_lr_scale), loss_b,
-                    cfg.per_level(cfg.joint_steps, lvl, 0), cfg.patience,
+                    p,
+                    _adam(p, cfg, cfg.joint_lr_scale),
+                    loss_b,
+                    cfg.per_level(cfg.joint_steps, lvl, 0),
+                    cfg.patience,
                     desc=f"joint@{sp}mm" if verbose else None,
                 )
                 log.add(name="joint", level_mm=sp, steps_done=done, loss_first=first, loss_best=best, seconds=time.perf_counter() - t_start)

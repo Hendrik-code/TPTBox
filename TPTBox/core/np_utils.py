@@ -33,6 +33,9 @@ from scipy.spatial.distance import cdist
 from skimage.measure import euler_number as _euler_number
 from skimage.measure import label as _label
 
+from TPTBox.core.compat import zip_strict
+from TPTBox.core.vert_constants import COORDINATE, LABEL_MAP, LABEL_REFERENCE
+
 try:
     import edt as _edt_pkg
 except ImportError:
@@ -41,21 +44,22 @@ except ImportError:
 _edt_fallback_warned = False
 
 
-def distance_transform_edt_fast(mask, sampling=None, parallel: int | None = None):
-    """Exact Euclidean distance transform, same return semantics as
-    ``scipy.ndimage.distance_transform_edt`` (distance to the nearest zero
-    voxel, per voxel; sampling in world units via ``sampling``).
+def distance_transform_edt_fast(mask, sampling=None, parallel: int | None = None) -> np.ndarray:
+    """Exact Euclidean distance transform, same return semantics as ``scipy.ndimage.distance_transform_edt``.
+
+    Distance to the nearest zero voxel, per voxel; sampling in world units via ``sampling``.
 
     Uses the ``edt`` C++ extension when importable (multithreaded, typically
     5-10x faster than scipy on large 3D label volumes) and falls back to
     scipy otherwise. ``return_indices`` isn't supported; use the scipy call
     directly if you need it.
     """
-    global _edt_fallback_warned
+    global _edt_fallback_warned  # noqa: PLW0603
     if _edt_pkg is None:
         if not _edt_fallback_warned:
             # Deferred import avoids a logger <-> np_utils import cycle at package init.
             from TPTBox import Print_Logger
+
             Print_Logger().on_warning(
                 "`edt` package not installed; falling back to scipy.ndimage.distance_transform_edt "
                 "(~5-10x slower on large 3D label volumes). Install with: pip install edt"
@@ -68,8 +72,6 @@ def distance_transform_edt_fast(mask, sampling=None, parallel: int | None = None
         parallel = os.cpu_count() or 1
     return _edt_pkg.edt(arr, anisotropy=aniso, parallel=parallel)
 
-from TPTBox.core.compat import zip_strict
-from TPTBox.core.vert_constants import COORDINATE, LABEL_MAP, LABEL_REFERENCE
 
 UINT = TypeVar("UINT", bound=np.unsignedinteger[Any])
 INT = TypeVar("INT", bound=np.signedinteger[Any])

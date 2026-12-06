@@ -31,10 +31,9 @@ from deepali.core import Axes, Sampling
 from deepali.core.functional import grid_sample
 from scipy.ndimage import map_coordinates
 
-from TPTBox.core.np_utils import distance_transform_edt_fast as distance_transform_edt
-
 from TPTBox import NII, POI, Image_Reference, Location, Vertebra_Instance, calc_poi_from_subreg_vert, to_nii
 from TPTBox.core.internal.deep_learning_utils import DEVICES, get_device
+from TPTBox.core.np_utils import distance_transform_edt_fast as distance_transform_edt
 from TPTBox.registration._deepali.polyrigid_optim import OptimLog, PolyrigidOptimConfig, centroid_world, refine_rigid
 from TPTBox.registration._ridged_points.deepali_point_registration import _horn_rigid
 
@@ -57,17 +56,15 @@ def _rigid_log_batch(L: np.ndarray) -> np.ndarray:
     for i in range(n):
         T = np.eye(4, dtype=np.float64)
         T[:3, :3] = L[i, :, 1:]
-        T[:3,  3] = L[i, :, 0]
+        T[:3, 3] = L[i, :, 0]
         if np.linalg.det(T[:3, :3]) <= 0:
-            raise ValueError(
-                f"log-Euclidean blend requires det(R) > 0, vertebra index {i} has det R = {np.linalg.det(T[:3, :3]):+.3f}"
-            )
+            raise ValueError(f"log-Euclidean blend requires det(R) > 0, vertebra index {i} has det R = {np.linalg.det(T[:3, :3]):+.3f}")
         M = scipy.linalg.logm(T)
         if np.max(np.abs(M.imag)) > 1e-6:
             raise ValueError(
                 f"principal matrix log is complex for vertebra index {i} -- rotation too close to pi; log-Euclidean blend undefined"
             )
-        out[i, :, 0]  = M.real[:3, 3]
+        out[i, :, 0] = M.real[:3, 3]
         out[i, :, 1:] = M.real[:3, :3]
     return out
 
@@ -88,10 +85,10 @@ def _rigid_exp_field(logfield: np.ndarray, device: torch.device, chunk: int = 2_
         e = min(s + chunk, n)
         T = torch.zeros((e - s, 4, 4), dtype=torch.float32, device=device)
         T[:, :3, :3] = torch.as_tensor(flat[s:e, :, 1:], dtype=torch.float32, device=device)
-        T[:, :3,  3] = torch.as_tensor(flat[s:e, :, 0],  dtype=torch.float32, device=device)
+        T[:, :3, 3] = torch.as_tensor(flat[s:e, :, 0], dtype=torch.float32, device=device)
         # Last row of T is already zero, as required for a rigid's Lie-algebra element.
         E = torch.linalg.matrix_exp(T)
-        out[s:e, :, 0]  = E[:, :3, 3].cpu().numpy()
+        out[s:e, :, 0] = E[:, :3, 3].cpu().numpy()
         out[s:e, :, 1:] = E[:, :3, :3].cpu().numpy()
     return out.reshape(shape)
 
@@ -184,7 +181,7 @@ class Polyrigid_Registration:
         fixed_poi: POI | None = None,
         moving_poi: POI | None = None,
         init: str = "auto",
-        refine_independent: bool  | Literal["non_horn"] | Sequence[int]|None = "non_horn",
+        refine_independent: bool | Literal["non_horn"] | Sequence[int] | None = "non_horn",
         force_refine: Sequence[int] | None = None,
         joint_refine: bool = False,
         nonrigid_ids: str | Sequence[int] | None = None,
@@ -394,10 +391,7 @@ class Polyrigid_Registration:
             L, self.optim_log = self._refine(ids, R0, t0, c_fix, crop, refine_ids, axes)
             self.shape_scales = dict(self.optim_log.shape)
             self.shape_flagged = list(self.shape_scales)
-            self._log(
-                f"optim: {self.optim_log.summary()} "
-                f"| ref={tuple(self.ref.shape)} ids={len(ids)} refine={len(refine_ids)}"
-            )
+            self._log(f"optim: {self.optim_log.summary()} | ref={tuple(self.ref.shape)} ids={len(ids)} refine={len(refine_ids)}")
         self.L = L
         self._precompute_fields()
 
@@ -490,11 +484,21 @@ class Polyrigid_Registration:
         shape_sub = [v for v in self.shape_flagged if v in refine_ids]
         axes_sub = None if axes is None else axes[sub_idx]
         L_sub, log = refine_rigid(
-            fixed_sub, mv_sub, refine_ids,
-            R0[sub_idx], t0[sub_idx], c_fix[sub_idx], self.optim, self.device,
-            independent=True, joint=False, fixed_other=None,
-            shape_ids=shape_sub, axes=axes_sub,
-            my=self.my, min_dist_mm=self.min_dist_mm,
+            fixed_sub,
+            mv_sub,
+            refine_ids,
+            R0[sub_idx],
+            t0[sub_idx],
+            c_fix[sub_idx],
+            self.optim,
+            self.device,
+            independent=True,
+            joint=False,
+            fixed_other=None,
+            shape_ids=shape_sub,
+            axes=axes_sub,
+            my=self.my,
+            min_dist_mm=self.min_dist_mm,
             fixed_voxel_weight=self.fixed_voxel_weight,
             verbose=self.verbose,
         )
@@ -514,10 +518,21 @@ class Polyrigid_Registration:
             # self.ref already filtered at construction; only clean the moving side here.
             mv_all = mv_all.filter_connected_components(list(ids), keep_label=True, max_count_component=1)
         L_all, log2 = refine_rigid(
-            self.ref, mv_all, ids, R_all, t_all, c_fix, self.optim, self.device,
-            independent=False, joint=True, fixed_other=fixed_other,
-            shape_ids=self.shape_flagged, axes=axes,
-            my=self.my, min_dist_mm=self.min_dist_mm,
+            self.ref,
+            mv_all,
+            ids,
+            R_all,
+            t_all,
+            c_fix,
+            self.optim,
+            self.device,
+            independent=False,
+            joint=True,
+            fixed_other=fixed_other,
+            shape_ids=self.shape_flagged,
+            axes=axes,
+            my=self.my,
+            min_dist_mm=self.min_dist_mm,
             fixed_voxel_weight=self.fixed_voxel_weight,
             verbose=self.verbose,
         )
