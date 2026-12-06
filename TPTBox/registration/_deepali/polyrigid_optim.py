@@ -28,7 +28,9 @@ import torch
 from deepali.core import PaddingMode, Sampling
 from deepali.core.functional import grid_sample
 from deepali.losses.functional import bending_loss, dice_loss
-from scipy.ndimage import distance_transform_edt, gaussian_filter
+from scipy.ndimage import gaussian_filter
+
+from TPTBox.core.np_utils import distance_transform_edt_fast as distance_transform_edt
 
 from TPTBox import NII
 
@@ -251,25 +253,68 @@ def _adam(p: _Params, cfg: PolyrigidOptimConfig, scale: float) -> torch.optim.Op
     return torch.optim.Adam(groups)
 
 
-def _run(p: _Params, opt, loss_fn, steps: int, patience: int):
-    """Adam loop with patience-based early stopping and best-state restore (pattern of ``Rigid_Registration_with_Tether``)."""
+def _run(p: _Params, opt, loss_fn, steps: int, patience: int, *, desc: str | None = None):
+    """Adam loop with patience-based early stopping and best-state restore (pattern of ``Rigid_Registration_with_Tether``).
+
+    If ``desc`` is given a tqdm bar is drawn for ``steps`` ticks, showing the current and best loss in its postfix.
+    """
+    bar = None
+    if desc is not None:
+        try:
+            from tqdm import tqdm
+            bar = tqdm(total=steps, desc=desc, leave=False, dynamic_ncols=True)
+        except ImportError:
+            bar = None
     best, best_state, bad, first, done = float("inf"), p.state(), 0, None, 0
-    for _ in range(steps):
-        opt.zero_grad()
-        loss = loss_fn()
-        v = float(loss.detach())
-        first = v if first is None else first
-        if v < best - 1e-5:
-            best, best_state, bad = v, p.state(), 0
-        else:
-            bad += 1
-            if bad > patience:
-                break
-        loss.backward()
-        opt.step()
-        done += 1
+    try:
+        for _ in range(steps):
+            opt.zero_grad()
+            loss = loss_fn()
+            v = float(loss.detach())
+            first = v if first is None else first
+            if v < best - 1e-5:
+                best, best_state, bad = v, p.state(), 0
+            else:
+                bad += 1
+                if bad > patience:
+                    break
+            loss.backward()
+            opt.step()
+            done += 1
+            if bar is not None:
+                bar.set_postfix_str(f"loss {v:.4f} best {best:.4f}")
+                bar.update(1)
+    finally:
+        if bar is not None:
+            bar.close()
     p.load(best_state)
     return (first if first is not None else float("nan")), best, done
+
+
+def _weighted_dice_loss(warped: torch.Tensor, target: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
+    """Soft Dice loss with optional per-voxel weighting.
+
+    When ``weight`` is ``None`` this is identical to the standard soft Dice
+    used throughout the optimiser. When a weight is provided, both the
+    intersection and the two per-mask totals are weighted:
+
+        dice = 2 * Σ(w·p·q) / (Σ(w·p) + Σ(w·q) + eps)
+        loss = 1 - dice
+
+    This lets specific voxels count for more (or less) in the overlap
+    without changing which voxels are 1 vs 0 in the masks.
+    """
+    if weight is None:
+        return dice_loss(warped, target)
+    # Broadcast weight to (B, C, …) — weight is shaped (…spatial)
+    w = weight
+    while w.dim() < warped.dim():
+        w = w.unsqueeze(0)
+    eps = 1e-6
+    reduce_dims = tuple(range(2, warped.dim()))
+    num = 2.0 * (w * warped * target).sum(dim=reduce_dims)
+    den = (w * warped).sum(dim=reduce_dims) + (w * target).sum(dim=reduce_dims) + eps
+    return 1.0 - (num / den).mean()
 
 
 def refine_rigid(
@@ -289,6 +334,7 @@ def refine_rigid(
     axes: np.ndarray | None = None,
     my: float = 1.5,
     min_dist_mm: float = 2.0,
+    fixed_voxel_weight: NII | None = None,
     verbose: bool = False,
 ) -> tuple[np.ndarray, OptimLog]:
     """Estimate / refine ``L_i`` (fixed -> moving, world mm) from masks. Returns ``L (n, 3, 4) = [t | R]`` and a log.
@@ -325,37 +371,64 @@ def refine_rigid(
             fix_oh = torch.as_tensor(_onehot(fa, ids, sigma), device=device)[None]
             mshape = ma.shape
 
+            # Optional per-voxel weight on the fixed grid, same spatial shape as fa.
+            # Rescaled with linear interpolation (continuous, not a label map).
+            if fixed_voxel_weight is not None:
+                fw = fixed_voxel_weight.copy()
+                fw.seg = False
+                fw = fw.rescale((sp,) * 3, order=1, verbose=False)
+                # Match target shape exactly via resample_from_to against the same grid as fx.
+                fw = fw.resample_from_to(fx, order=1, verbose=False)
+                fw_arr = fw.get_array().astype(np.float32)
+                fw_tensor = torch.as_tensor(fw_arr, device=device)
+            else:
+                fw_tensor = None
+
             if independent:
                 tasks = []
                 margin = int(np.ceil(cfg.bbox_margin_mm / sp))
                 for c, v in enumerate(ids):
                     idx = np.argwhere(fa == v)
+                    if idx.size == 0:
+                        # Vertebra has zero voxels in the fixed label map at this pyramid level.
+                        # Happens when a thin-slice or FOV-edge vertebra is wiped out by the
+                        # coarse rescale (e.g. 6 mm). Skip it; its closed-form rigid init
+                        # carries through unchanged.
+                        continue
                     lo = np.maximum(idx.min(0) - margin, 0)
                     hi = np.minimum(idx.max(0) + margin + 1, fa.shape)
                     sl = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
-                    tasks.append((c, sl, world[sl][None], fix_oh[:, c : c + 1][(slice(None), slice(None), *sl)]))
+                    w_crop = fw_tensor[sl] if fw_tensor is not None else None
+                    tasks.append((c, sl, world[sl][None], fix_oh[:, c : c + 1][(slice(None), slice(None), *sl)], w_crop))
 
-                def loss_a():
-                    R, t = p.Rt()
-                    total = 0.0
-                    for c, _sl, w_bb, tgt in tasks:
-                        f = w_bb[0] @ R[c].T + t[c]  # fixed world -> moving world, rigid map of vertebra c
-                        warped = _sample(mov_oh[:, c : c + 1], f[None], inv_m, mshape)
-                        total = total + cfg.w_dice * dice_loss(warped, tgt)
-                    return total / len(tasks) + cfg.w_scale * p.shape_penalty()
+                if tasks:
+                    def loss_a():
+                        R, t = p.Rt()
+                        total = 0.0
+                        for c, _sl, w_bb, tgt, w_crop in tasks:
+                            f = w_bb[0] @ R[c].T + t[c]  # fixed world -> moving world, rigid map of vertebra c
+                            warped = _sample(mov_oh[:, c : c + 1], f[None], inv_m, mshape)
+                            total = total + cfg.w_dice * _weighted_dice_loss(warped, tgt, w_crop)
+                        return total / len(tasks) + cfg.w_scale * p.shape_penalty()
 
-                t_start = time.perf_counter()
-                first, best, done = _run(p, _adam(p, cfg, 1.0), loss_a, cfg.per_level(cfg.steps, lvl, 0), cfg.patience)
-                log.add(
-                    name="independent",
-                    level_mm=sp,
-                    steps_done=done,
-                    loss_first=first,
-                    loss_best=best,
-                    seconds=time.perf_counter() - t_start,
-                )
-                if verbose:
-                    print("[Polyrigid optim]", log.stages[-1])
+                    t_start = time.perf_counter()
+                    first, best, done = _run(
+                        p, _adam(p, cfg, 1.0), loss_a,
+                        cfg.per_level(cfg.steps, lvl, 0), cfg.patience,
+                        desc=f"independent@{sp}mm" if verbose else None,
+                    )
+                    log.add(
+                        name="independent",
+                        level_mm=sp,
+                        steps_done=done,
+                        loss_first=first,
+                        loss_best=best,
+                        seconds=time.perf_counter() - t_start,
+                    )
+                    if verbose:
+                        print("[Polyrigid optim]", log.stages[-1])
+                elif verbose:
+                    print(f"[Polyrigid optim] independent@{sp}mm skipped: no vertebrae left at this level")
 
             if joint:
                 t_start = time.perf_counter()
@@ -383,7 +456,10 @@ def refine_rigid(
                 def loss_b():
                     f = field_of()
                     warped = _sample(mov_oh, f[None], inv_m, mshape)
-                    loss = cfg.w_dice * dice_loss(warped, fix_oh, reduction="none").mean()
+                    if fw_tensor is None:
+                        loss = cfg.w_dice * dice_loss(warped, fix_oh, reduction="none").mean()
+                    else:
+                        loss = cfg.w_dice * _weighted_dice_loss(warped, fix_oh, fw_tensor)
                     if cfg.w_fold > 0 or cfg.w_incomp > 0:
                         det = jacobian_det(f, zoom)
                         if cfg.w_fold > 0:
@@ -396,7 +472,11 @@ def refine_rigid(
                         loss = loss + cfg.w_bend * bending_loss(u, spacing=tuple(reversed(zoom)))
                     return loss
 
-                first, best, done = _run(p, _adam(p, cfg, cfg.joint_lr_scale), loss_b, cfg.per_level(cfg.joint_steps, lvl, 0), cfg.patience)
+                first, best, done = _run(
+                    p, _adam(p, cfg, cfg.joint_lr_scale), loss_b,
+                    cfg.per_level(cfg.joint_steps, lvl, 0), cfg.patience,
+                    desc=f"joint@{sp}mm" if verbose else None,
+                )
                 log.add(name="joint", level_mm=sp, steps_done=done, loss_first=first, loss_best=best, seconds=time.perf_counter() - t_start)
                 if verbose:
                     print("[Polyrigid optim]", log.stages[-1])

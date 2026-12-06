@@ -25,10 +25,13 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
+import scipy.linalg
 import torch
 from deepali.core import Axes, Sampling
 from deepali.core.functional import grid_sample
-from scipy.ndimage import distance_transform_edt, map_coordinates
+from scipy.ndimage import map_coordinates
+
+from TPTBox.core.np_utils import distance_transform_edt_fast as distance_transform_edt
 
 from TPTBox import NII, POI, Image_Reference, Location, Vertebra_Instance, calc_poi_from_subreg_vert, to_nii
 from TPTBox.core.internal.deep_learning_utils import DEVICES, get_device
@@ -37,6 +40,60 @@ from TPTBox.registration._ridged_points.deepali_point_registration import _horn_
 
 RIGID_SUBREGS = (Location.Vertebra_Corpus, Location.Spinosus_Process, Location.Arcus_Vertebrae)
 _EPS = 1e-6
+
+
+def _rigid_log_batch(L: np.ndarray) -> np.ndarray:
+    """Per-vertebra principal matrix log of the homogeneous SE(3) rigid.
+
+    Input ``L`` is ``(N, 3, 4)`` with column 0 the translation ``t`` and columns 1..3 the rotation
+    ``R`` (the ``[t | R]`` convention used everywhere else in this file). Returns the Lie-algebra
+    element in the *same* ``[u | Omega]`` ``(N, 3, 4)`` layout: column 0 is ``u`` (the vector part
+    of ``log([[R, t], [0,0,0,1]])``), columns 1..3 are the skew-symmetric ``Omega = log R``. The
+    zero last row of the 4x4 log is dropped. Raises on reflections (``det R < 0``) or rotations
+    whose principal log is complex (near-pi).
+    """
+    n = len(L)
+    out = np.zeros((n, 3, 4), dtype=np.float64)
+    for i in range(n):
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = L[i, :, 1:]
+        T[:3,  3] = L[i, :, 0]
+        if np.linalg.det(T[:3, :3]) <= 0:
+            raise ValueError(
+                f"log-Euclidean blend requires det(R) > 0, vertebra index {i} has det R = {np.linalg.det(T[:3, :3]):+.3f}"
+            )
+        M = scipy.linalg.logm(T)
+        if np.max(np.abs(M.imag)) > 1e-6:
+            raise ValueError(
+                f"principal matrix log is complex for vertebra index {i} -- rotation too close to pi; log-Euclidean blend undefined"
+            )
+        out[i, :, 0]  = M.real[:3, 3]
+        out[i, :, 1:] = M.real[:3, :3]
+    return out
+
+
+def _rigid_exp_field(logfield: np.ndarray, device: torch.device, chunk: int = 2_000_000) -> np.ndarray:
+    """Per-voxel matrix exp of a Lie-algebra SE(3) field.
+
+    ``logfield`` is ``(..., 12)`` holding ``[u | Omega]`` per voxel (same column layout as the
+    Lie-group ``[t | R]`` convention). Returns the same-shape array holding ``[t | R]`` of the
+    rigid at that voxel. Uses torch batched matrix_exp on ``device`` with chunking so a big fixed
+    grid doesn't OOM.
+    """
+    shape = logfield.shape
+    flat = logfield.reshape(-1, 3, 4).astype(np.float32)
+    n = len(flat)
+    out = np.empty_like(flat)
+    for s in range(0, n, chunk):
+        e = min(s + chunk, n)
+        T = torch.zeros((e - s, 4, 4), dtype=torch.float32, device=device)
+        T[:, :3, :3] = torch.as_tensor(flat[s:e, :, 1:], dtype=torch.float32, device=device)
+        T[:, :3,  3] = torch.as_tensor(flat[s:e, :, 0],  dtype=torch.float32, device=device)
+        # Last row of T is already zero, as required for a rigid's Lie-algebra element.
+        E = torch.linalg.matrix_exp(T)
+        out[s:e, :, 0]  = E[:, :3, 3].cpu().numpy()
+        out[s:e, :, 1:] = E[:, :3, :3].cpu().numpy()
+    return out.reshape(shape)
 
 
 def default_rigid_ids() -> list[int]:
@@ -128,6 +185,7 @@ class Polyrigid_Registration:
         moving_poi: POI | None = None,
         init: str = "auto",
         refine_independent: bool  | Literal["non_horn"] | Sequence[int]|None = "non_horn",
+        force_refine: Sequence[int] | None = None,
         joint_refine: bool = False,
         nonrigid_ids: str | Sequence[int] | None = None,
         optim: PolyrigidOptimConfig | None = None,
@@ -143,9 +201,21 @@ class Polyrigid_Registration:
         gpu: int | None = None,
         vert_ids: Sequence[int] | None = None,
         auto_fit: bool = True,
+        fixed_voxel_weight: Image_Reference | None = None,
+        blend_mode: Literal["linear", "log_euclidean"] = "linear",
+        filter_one_cc: bool = False,
         verbose: bool = True,
     ) -> None:
         assert init in ("auto", "poi", "centroid"), init
+        assert blend_mode in ("linear", "log_euclidean"), blend_mode
+        self.blend_mode = blend_mode
+        # When True, every vertebra label is reduced to its largest connected component
+        # in BOTH the fixed and the moving label maps **right before** they're handed to
+        # the Adam mask-overlap refinement. POIs, the polyrigid blend grid, and the
+        # saved vert masks stay untouched -- only the loss sees the cleaned-up masks.
+        # Guards against SPINEPS stray-fleck mislabels (e.g. a 748-voxel ghost "S1" in
+        # the neck pulling the sacrum Adam fit way off).
+        self.filter_one_cc = filter_one_cc
         self.fixed_vert = to_nii(fixed_vert, True)
         self.fixed_subreg = None if fixed_subreg is None else to_nii(fixed_subreg, True)
         self.moving_vert = to_nii(moving_vert, True)
@@ -154,6 +224,10 @@ class Polyrigid_Registration:
         self.moving_poi = moving_poi
         self.init = init
         self.refine_independent = refine_independent
+        # Extra vertebra ids that must always go through the independent Adam refine stage,
+        # on top of whatever ``refine_independent`` resolves to. Intended for user-flagged
+        # "wrong" vertebrae whose Horn POI init is unreliable.
+        self.force_refine: set[int] = {int(v) for v in (force_refine or ())}
         self.joint_refine = joint_refine
         self.nonrigid_ids = nonrigid_ids
         self.shape_scales: dict[int, tuple[float, float]] = {}  # vertebra id -> (SI scale, isotropic scale)
@@ -169,6 +243,8 @@ class Polyrigid_Registration:
         self.reference = None if reference is None else to_nii(reference, True)
         self.device = get_device(ddevice, 0 if gpu is None else gpu)
         self.vert_ids = list(default_rigid_ids() if vert_ids is None else vert_ids)
+        # Optional per-voxel weight on the fixed grid. Not a segmentation (continuous).
+        self.fixed_voxel_weight = None if fixed_voxel_weight is None else to_nii(fixed_voxel_weight, False)
         self.verbose = verbose
         self.fitted = False
         # filled by fit()
@@ -291,6 +367,13 @@ class Polyrigid_Registration:
         elif self.crop_margin_vox is not None:
             crop = ref.compute_crop(dist=self.crop_margin_vox)
             ref = ref.apply_crop(crop)
+        if self.filter_one_cc:
+            # Strip stray-fleck mislabels from the fixed label map: these drive BOTH the Adam
+            # mask-overlap loss and -- more importantly -- the polyrigid blend's hard-override
+            # region. A 748-voxel ghost "S1" in the neck would otherwise get the sacrum rigid
+            # applied *inside its own mask* at blend time, dragging neck content down to the
+            # sacrum (the "other side of the image" artifact).
+            ref = ref.filter_connected_components(list(ids), keep_label=True, max_count_component=1)
         self.ref = ref
         self._vert_arr = ref.get_seg_array().astype(np.int32)
 
@@ -311,7 +394,10 @@ class Polyrigid_Registration:
             L, self.optim_log = self._refine(ids, R0, t0, c_fix, crop, refine_ids, axes)
             self.shape_scales = dict(self.optim_log.shape)
             self.shape_flagged = list(self.shape_scales)
-            self._log("optim:", self.optim_log.summary())
+            self._log(
+                f"optim: {self.optim_log.summary()} "
+                f"| ref={tuple(self.ref.shape)} ids={len(ids)} refine={len(refine_ids)}"
+            )
         self.L = L
         self._precompute_fields()
 
@@ -326,19 +412,27 @@ class Polyrigid_Registration:
         return self
 
     def _resolve_refine_ids(self, ids: Sequence[int]) -> list[int]:
-        """Translate ``refine_independent`` into the explicit list of ids to refine."""
+        """Translate ``refine_independent`` (+ ``force_refine``) into the explicit list of ids to refine."""
         ri = self.refine_independent
         if ri is True:
-            return list(ids)
-        if ri is False:
-            return []
-        if ri is None:
-            return list(ids) if any(k != "horn" for k in self.init_kinds.values()) else []
-        if isinstance(ri, str):
+            base: list[int] = list(ids)
+        elif ri is False:
+            base = []
+        elif ri is None:
+            base = list(ids) if any(k != "horn" for k in self.init_kinds.values()) else []
+        elif isinstance(ri, str):
             assert ri == "non_horn", f"refine_independent string must be 'non_horn', got {ri!r}"
-            return [v for v in ids if self.init_kinds.get(v) != "horn"]
-        rset = {int(v) for v in ri}
-        return [v for v in ids if v in rset]
+            base = [v for v in ids if self.init_kinds.get(v) != "horn"]
+        else:
+            rset = {int(v) for v in ri}
+            base = [v for v in ids if v in rset]
+        # Union in any user-forced ids that are present in ``ids`` and not already included.
+        if self.force_refine:
+            base_set = set(base)
+            id_set = {int(v) for v in ids}
+            extras = [v for v in ids if int(v) in self.force_refine and int(v) in id_set and int(v) not in base_set]
+            base = base + extras
+        return base
 
     def _refine(self, ids, R0, t0, c_fix, crop, refine_ids: Sequence[int], axes=None):
         """Stage A / B of :mod:`polyrigid_optim` on the cropped fixed grid and a cropped moving label map.
@@ -367,11 +461,17 @@ class Polyrigid_Registration:
             mv = self.moving_vert.extract_label(ids, keep_label=True)
             margin = int(np.ceil(30.0 / float(min(mv.zoom))))
             mv = mv.apply_crop(mv.compute_crop(dist=margin))
+            if self.filter_one_cc:
+                # self.ref was already filtered at construction time; only the moving side
+                # still carries stray flecks since it isn't stored filtered anywhere else.
+                mv = mv.filter_connected_components(list(ids), keep_label=True, max_count_component=1)
             return refine_rigid(
                 self.ref, mv, ids, R0, t0, c_fix, self.optim, self.device,
                 independent=independent, joint=self.joint_refine, fixed_other=fixed_other,
                 shape_ids=self.shape_flagged, axes=axes,
-                my=self.my, min_dist_mm=self.min_dist_mm, verbose=self.verbose,
+                my=self.my, min_dist_mm=self.min_dist_mm,
+                fixed_voxel_weight=self.fixed_voxel_weight,
+                verbose=self.verbose,
             )  # fmt: skip
 
         # Subset path: stage A on refine_ids, then (optional) stage B on all ids with the
@@ -384,6 +484,9 @@ class Polyrigid_Registration:
         margin = int(np.ceil(30.0 / float(min(mv_sub.zoom))))
         mv_sub = mv_sub.apply_crop(mv_sub.compute_crop(dist=margin))
         fixed_sub = self.ref.extract_label(refine_ids, keep_label=True)
+        if self.filter_one_cc:
+            # self.ref already filtered at construction; only clean the moving side here.
+            mv_sub = mv_sub.filter_connected_components(list(refine_ids), keep_label=True, max_count_component=1)
         shape_sub = [v for v in self.shape_flagged if v in refine_ids]
         axes_sub = None if axes is None else axes[sub_idx]
         L_sub, log = refine_rigid(
@@ -391,7 +494,9 @@ class Polyrigid_Registration:
             R0[sub_idx], t0[sub_idx], c_fix[sub_idx], self.optim, self.device,
             independent=True, joint=False, fixed_other=None,
             shape_ids=shape_sub, axes=axes_sub,
-            my=self.my, min_dist_mm=self.min_dist_mm, verbose=self.verbose,
+            my=self.my, min_dist_mm=self.min_dist_mm,
+            fixed_voxel_weight=self.fixed_voxel_weight,
+            verbose=self.verbose,
         )
         for k, i in enumerate(sub_idx):
             L_full[i] = L_sub[k]
@@ -405,11 +510,16 @@ class Polyrigid_Registration:
         mv_all = self.moving_vert.extract_label(ids, keep_label=True)
         margin_all = int(np.ceil(30.0 / float(min(mv_all.zoom))))
         mv_all = mv_all.apply_crop(mv_all.compute_crop(dist=margin_all))
+        if self.filter_one_cc:
+            # self.ref already filtered at construction; only clean the moving side here.
+            mv_all = mv_all.filter_connected_components(list(ids), keep_label=True, max_count_component=1)
         L_all, log2 = refine_rigid(
             self.ref, mv_all, ids, R_all, t_all, c_fix, self.optim, self.device,
             independent=False, joint=True, fixed_other=fixed_other,
             shape_ids=self.shape_flagged, axes=axes,
-            my=self.my, min_dist_mm=self.min_dist_mm, verbose=self.verbose,
+            my=self.my, min_dist_mm=self.min_dist_mm,
+            fixed_voxel_weight=self.fixed_voxel_weight,
+            verbose=self.verbose,
         )
         # merge logs: keep subset-stage-A entries and joint-stage-B entries.
         log.stages = [*log.stages, *log2.stages]
@@ -417,12 +527,26 @@ class Polyrigid_Registration:
         return L_all, log
 
     def _precompute_fields(self) -> None:
-        """Distances (mm), weights and the blended linear field L(t) on the fixed grid (eqs 13–19)."""
+        """Distances (mm), weights and the blended rigid field L(t) on the fixed grid (eqs 13–19).
+
+        With ``blend_mode="linear"`` the classical Little/Hill/Hawkes 1997 scheme is used: the
+        3x4 rigid matrices are averaged with the inverse-distance weights. Linearly averaging
+        rotations yields a non-rotation in the gap regions (``det < 1``, non-orthogonal columns),
+        producing non-invertible maps when two neighbours' rotations disagree strongly.
+
+        With ``blend_mode="log_euclidean"`` the per-vertebra matrix logs are averaged in SE(3)'s
+        Lie algebra and ``matrix_exp`` lifts the result back to a rigid at every voxel centre
+        (Arsigny, Commowick, Pennec, Ayache -- "A Log-Euclidean Polyaffine Framework ..." 2006/
+        2009). The hard override inside each mask still pins the field to the vertebra's own
+        rigid exactly; the two modes differ only in the blended gap region.
+        """
         assert self._vert_arr is not None
         arr = self._vert_arr
         zoom = tuple(float(z) for z in self.ref.zoom)
         # D0 is the distance to the union of all rigid objects (0 inside).
         self._D0 = distance_transform_edt(arr == 0, sampling=zoom).astype(np.float32)  # type: ignore[assignment]
+        # Source to blend: linear uses L_i directly; log_euclidean uses log L_i in SE(3).
+        src = _rigid_log_batch(self.L) if self.blend_mode == "log_euclidean" else self.L
         num = np.zeros((*arr.shape, 12), dtype=np.float32)
         q_sum = np.zeros(arr.shape, dtype=np.float32)
         for i, v in enumerate(self.ids):
@@ -430,11 +554,14 @@ class Polyrigid_Registration:
             q = np.zeros_like(d, dtype=np.float32)
             nz = d > 0
             q[nz] = d[nz] ** (-self.my)
-            num += q[..., None] * self.L[i].reshape(1, 1, 1, 12).astype(np.float32)
+            num += q[..., None] * src[i].reshape(1, 1, 1, 12).astype(np.float32)
             q_sum += q
         num /= np.maximum(q_sum, _EPS)[..., None]  # no NaN where all q are 0
         for i, v in enumerate(self.ids):  # w_i = 1 inside object i, 0 inside the others
-            num[arr == v] = self.L[i].reshape(12)
+            num[arr == v] = src[i].reshape(12)
+        if self.blend_mode == "log_euclidean":
+            # Map the blended Lie-algebra element back to SE(3) per voxel -> rigid 3x4.
+            num = _rigid_exp_field(num, device=self.device)
         self._Lfield = num
 
     def _interp(self, field: np.ndarray, world: np.ndarray) -> np.ndarray:
@@ -611,6 +738,7 @@ class Polyrigid_Registration:
             "ids": self.ids, "L": self.L, "landmarks_fixed": self.landmarks_fixed, "landmarks_moving": self.landmarks_moving,
             "landmark_keys": self.landmark_keys, "B": self.B, "my": self.my, "ridge": self.ridge,
             "ref_shape": self.ref.shape, "ref_affine": np.asarray(self.ref.affine), "vert": self._vert_arr,
+            "blend_mode": self.blend_mode,
         }  # fmt: skip
         with open(path, "wb") as f:
             pickle.dump(state, f)
@@ -625,6 +753,7 @@ class Polyrigid_Registration:
         self.moving_vert = to_nii(moving_vert, True)
         self.fixed_vert = fv
         self.my, self.ridge, self.ids, self.L = s["my"], s["ridge"], s["ids"], s["L"]
+        self.blend_mode = s.get("blend_mode", "linear")
         self.verbose, self.device, self.landmark_keys = False, torch.device("cpu"), s["landmark_keys"]
         self._field = None
         # reproduce the crop: same affine/shape as stored
