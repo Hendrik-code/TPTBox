@@ -20,6 +20,9 @@ matplotlib = "^3.8.2"
 dill = "^0.3.7"
 fill-voids = "^2.0.6"
 connected-components-3d = "^3.12.3"
+# Multithreaded C++ Euclidean distance transform; drop-in used by
+# TPTBox.core.np_utils.distance_transform_edt_fast with a scipy fallback.
+edt = "*"
 tqdm = "*"
 joblib = "*"
 scikit-learn = "*"
