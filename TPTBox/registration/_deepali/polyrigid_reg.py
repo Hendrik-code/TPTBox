@@ -381,11 +381,15 @@ class Polyrigid_Registration:
         if self.shape_flagged:
             self._log("vertebrae that may change shape:", self.shape_flagged)
         refine_ids = self._resolve_refine_ids(ids)
-        if self.nonrigid_ids == "auto" and self.refine_independent is None:
-            # Reset vertebrae need to be re-fitted rigidly; same historical override.
-            refine_ids = list(ids)
+        if self.nonrigid_ids == "auto":
+            # Without a tolerance the step-1 shape fit would never be dropped, so "auto" would
+            # keep every vertebra flagged. The condition is on ``self.nonrigid_ids`` alone --
+            # independent of ``refine_independent`` -- because this gates the drop, not the refine list.
             if self.optim.shape_tol <= 0:
                 self.optim = dataclasses.replace(self.optim, shape_tol=0.05)
+            if self.refine_independent is None:
+                # Reset vertebrae need to be re-fitted rigidly; same historical override.
+                refine_ids = list(ids)
         L = np.concatenate([t0[:, :, None], R0], axis=2)
         if refine_ids or self.joint_refine or self.shape_flagged:
             L, self.optim_log = self._refine(ids, R0, t0, c_fix, crop, refine_ids, axes)
